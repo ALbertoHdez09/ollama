@@ -61,12 +61,25 @@ func TestEditorRunsDoNotRewriteConfig(t *testing.T) {
 				return filepath.Join(home, ".kimi", "config.toml")
 			},
 		},
+		{
+			name:   "goose",
+			binary: "goose",
+			runner: &Goose{},
+			checkPath: func(home string) string {
+				return filepath.Join(home, ".config", "goose", "custom_providers", "ollama.json")
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.name == "pool" && poolsideGOOS == "windows" {
 				t.Skip("Poolside is intentionally unsupported on Windows")
+			}
+			if tt.name == "goose" {
+				prev := gooseGOOS
+				t.Cleanup(func() { gooseGOOS = prev })
+				gooseGOOS = "linux" // force CLI path so we don't try to launch Goose.app
 			}
 
 			home := t.TempDir()
