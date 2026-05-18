@@ -5,50 +5,91 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/internal/fileutil"
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/progress"
 	"github.com/ollama/ollama/types/model"
+	"golang.org/x/term"
 )
 
 // Pi implements Runner and Editor for Pi (Pi Coding Agent) integration
 type Pi struct{}
 
 const (
-	piNpmPackage      = "@mariozechner/pi-coding-agent"
-	piWebSearchSource = "npm:@ollama/pi-web-search"
-	piWebSearchPkg    = "@ollama/pi-web-search"
+	piNpmPackage       = "@earendil-works/pi-coding-agent"
+	piLegacyNpmPackage = "@mariozechner/pi-coding-agent"
+	piWebSearchSource  = "npm:@ollama/pi-web-search"
+	piWebSearchPkg     = "@ollama/pi-web-search"
 )
 
 func (p *Pi) String() string { return "Pi" }
 
+var npmRegistryBaseURL = "https://registry.npmjs.org"
+
 func (p *Pi) Run(model string, args []string) error {
-	fmt.Fprintf(os.Stderr, "\n%sPreparing Pi...%s\n", ansiGray, ansiReset)
+	status := newPiLaunchStatus()
+	defer status.StopAndClear()
+
+	status.Set("Preparing Pi...")
 	if err := ensureNpmInstalled(); err != nil {
 		return err
 	}
 
-	fmt.Fprintf(os.Stderr, "%sChecking Pi installation...%s\n", ansiGray, ansiReset)
-	bin, err := ensurePiInstalled()
+	status.Set("Checking Pi installation...")
+	bin, err := ensurePiInstalledWithStatus(status)
 	if err != nil {
 		return err
 	}
 
-	ensurePiWebSearchPackage(bin)
+	ensurePiWebSearchPackageWithStatus(bin, status)
 
-	fmt.Fprintf(os.Stderr, "\n%sLaunching Pi...%s\n\n", ansiGray, ansiReset)
+	status.Set("Launching Pi...")
+	status.StopAndClear()
 
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+type piLaunchStatus struct {
+	progress *progress.Progress
+	spinner  *progress.Spinner
+}
+
+func newPiLaunchStatus() *piLaunchStatus {
+	return &piLaunchStatus{}
+}
+
+func (s *piLaunchStatus) Set(message string) {
+	if s == nil || !term.IsTerminal(int(os.Stderr.Fd())) {
+		return
+	}
+	if s.progress == nil {
+		s.progress = progress.NewProgress(os.Stderr)
+		s.spinner = progress.NewSpinner("")
+		s.progress.Add("pi", s.spinner)
+		return
+	}
+}
+
+func (s *piLaunchStatus) StopAndClear() {
+	if s == nil || s.progress == nil {
+		return
+	}
+	s.progress.StopAndClear()
+	s.progress = nil
+	s.spinner = nil
 }
 
 func ensureNpmInstalled() error {
@@ -59,7 +100,30 @@ func ensureNpmInstalled() error {
 }
 
 func ensurePiInstalled() (string, error) {
+	return ensurePiInstalledWithStatus(nil)
+}
+
+func ensurePiInstalledWithStatus(status *piLaunchStatus) (string, error) {
 	if _, err := exec.LookPath("pi"); err == nil {
+		pkg, pkgErr := installedPiPackage()
+		if pkgErr == nil && pkg == piLegacyNpmPackage {
+			status.StopAndClear()
+			ok, err := ConfirmPrompt("Switch Pi to the official package? Your settings and extensions will be kept.")
+			if err != nil {
+				return "", err
+			}
+			if !ok {
+				return "", fmt.Errorf("pi migration cancelled\n\nTo migrate later, re-run:\n  ollama launch pi\n\nOr migrate manually:\n  npm uninstall -g %s\n  npm install -g %s", piLegacyNpmPackage, piNpmPackage)
+			}
+
+			status.Set("Updating Pi...")
+			if err := uninstallLegacyPiPackage(); err != nil {
+				return "", err
+			}
+			if err := installPiPackage(); err != nil {
+				return "", err
+			}
+		}
 		return "pi", nil
 	}
 
@@ -67,7 +131,8 @@ func ensurePiInstalled() (string, error) {
 		return "", fmt.Errorf("pi is not installed and required dependencies are missing\n\nInstall the following first:\n  npm (Node.js): https://nodejs.org/\n\nThen re-run:\n  ollama launch pi")
 	}
 
-	ok, err := ConfirmPrompt("Pi is not installed. Install with npm?")
+	status.StopAndClear()
+	ok, err := ConfirmPrompt("Install Pi with npm?")
 	if err != nil {
 		return "", err
 	}
@@ -75,60 +140,132 @@ func ensurePiInstalled() (string, error) {
 		return "", fmt.Errorf("pi installation cancelled")
 	}
 
-	fmt.Fprintf(os.Stderr, "\nInstalling Pi...\n")
-	cmd := exec.Command("npm", "install", "-g", piNpmPackage+"@latest")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("failed to install pi: %w", err)
+	status.Set("Installing Pi...")
+	if err := installPiPackage(); err != nil {
+		return "", err
 	}
 
 	if _, err := exec.LookPath("pi"); err != nil {
 		return "", fmt.Errorf("pi was installed but the binary was not found on PATH\n\nYou may need to restart your shell")
 	}
 
-	fmt.Fprintf(os.Stderr, "%sPi installed successfully%s\n\n", ansiGreen, ansiReset)
 	return "pi", nil
 }
 
-func ensurePiWebSearchPackage(bin string) {
-	if !shouldManagePiWebSearch() {
-		fmt.Fprintf(os.Stderr, "%sCloud is disabled; skipping %s setup.%s\n", ansiGray, piWebSearchPkg, ansiReset)
-		return
+func installPiPackage() error {
+	if err := runQuietCommand("npm", "install", "-g", piNpmPackage+"@latest"); err != nil {
+		return fmt.Errorf("failed to install pi: %w", err)
+	}
+	return nil
+}
+
+func uninstallLegacyPiPackage() error {
+	if err := runQuietCommand("npm", "uninstall", "-g", piLegacyNpmPackage); err != nil {
+		return fmt.Errorf("failed to remove legacy pi package: %w", err)
+	}
+	return nil
+}
+
+func runQuietCommand(name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	msg := strings.TrimSpace(string(out))
+	if msg == "" {
+		return err
+	}
+	return fmt.Errorf("%w: %s", err, msg)
+}
+
+func installedPiPackage() (string, error) {
+	if _, err := exec.LookPath("npm"); err != nil {
+		return "", err
 	}
 
-	fmt.Fprintf(os.Stderr, "%sChecking Pi web search package...%s\n", ansiGray, ansiReset)
-
-	installed, err := piPackageInstalled(bin, piWebSearchSource)
+	installed, err := npmPackageInstalled(piNpmPackage)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s  Warning: could not check %s installation: %v%s\n", ansiYellow, piWebSearchPkg, err, ansiReset)
+		return "", err
+	}
+	if installed {
+		return piNpmPackage, nil
+	}
+
+	installed, err = npmPackageInstalled(piLegacyNpmPackage)
+	if err != nil {
+		return "", err
+	}
+	if installed {
+		return piLegacyNpmPackage, nil
+	}
+
+	return "", nil
+}
+
+func npmPackageInstalled(pkg string) (bool, error) {
+	cmd := exec.Command("npm", "ls", "-g", pkg, "--depth=0", "--json")
+	out, err := cmd.Output()
+
+	var payload struct {
+		Dependencies map[string]json.RawMessage `json:"dependencies"`
+	}
+
+	if parseErr := json.Unmarshal(out, &payload); parseErr == nil {
+		_, ok := payload.Dependencies[pkg]
+		if ok {
+			return true, nil
+		}
+		return false, nil
+	}
+
+	if err == nil {
+		return false, nil
+	}
+
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		msg := strings.TrimSpace(string(exitErr.Stderr))
+		if msg == "" {
+			msg = strings.TrimSpace(string(out))
+		}
+		if msg == "" {
+			return false, err
+		}
+		return false, fmt.Errorf("%w: %s", err, msg)
+	}
+
+	return false, err
+}
+
+func ensurePiWebSearchPackageWithStatus(bin string, status *piLaunchStatus) {
+	if !shouldManagePiWebSearch() {
 		return
 	}
 
-	if !installed {
-		fmt.Fprintf(os.Stderr, "%sInstalling %s...%s\n", ansiGray, piWebSearchPkg, ansiReset)
-		cmd := exec.Command(bin, "install", piWebSearchSource)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			fmt.Fprintf(os.Stderr, "%s  Warning: could not install %s: %v%s\n", ansiYellow, piWebSearchPkg, err, ansiReset)
+	status.Set("Checking Pi web search package...")
+
+	pkg, err := piPackageInfo(bin, piWebSearchSource)
+	if err != nil {
+		return
+	}
+
+	if !pkg.installed {
+		status.Set("Installing " + piWebSearchPkg + "...")
+		if err := runQuietCommand(bin, "install", piWebSearchSource); err != nil {
 			return
 		}
-
-		fmt.Fprintf(os.Stderr, "%s  ✓ Installed %s%s\n", ansiGreen, piWebSearchPkg, ansiReset)
 		return
 	}
 
-	fmt.Fprintf(os.Stderr, "%sUpdating %s...%s\n", ansiGray, piWebSearchPkg, ansiReset)
-	cmd := exec.Command(bin, "update", piWebSearchSource)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "%s  Warning: could not update %s: %v%s\n", ansiYellow, piWebSearchPkg, err, ansiReset)
+	updateAvailable, err := piWebSearchUpdateAvailable(pkg.installedPath)
+	if err != nil || !updateAvailable {
 		return
 	}
 
-	fmt.Fprintf(os.Stderr, "%s  ✓ Updated %s%s\n", ansiGreen, piWebSearchPkg, ansiReset)
+	status.Set("Updating " + piWebSearchPkg + "...")
+	if err := runQuietCommand(bin, "update", piWebSearchSource); err != nil {
+		return
+	}
 }
 
 func shouldManagePiWebSearch() bool {
@@ -144,25 +281,108 @@ func shouldManagePiWebSearch() bool {
 	return true
 }
 
-func piPackageInstalled(bin, source string) (bool, error) {
+type piPackageListEntry struct {
+	installed     bool
+	installedPath string
+}
+
+func piPackageInfo(bin, source string) (piPackageListEntry, error) {
 	cmd := exec.Command(bin, "list")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {
-			return false, err
+			return piPackageListEntry{}, err
 		}
-		return false, fmt.Errorf("%w: %s", err, msg)
+		return piPackageListEntry{}, fmt.Errorf("%w: %s", err, msg)
 	}
 
-	for _, line := range strings.Split(string(out), "\n") {
+	lines := strings.Split(string(out), "\n")
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, source) {
-			return true, nil
+			return piPackageListEntry{installed: true, installedPath: piPackageListInstalledPath(lines[i+1:])}, nil
 		}
 	}
 
-	return false, nil
+	return piPackageListEntry{}, nil
+}
+
+func piPackageListInstalledPath(lines []string) string {
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "npm:") || strings.HasPrefix(trimmed, "git:") || strings.HasSuffix(trimmed, ":") {
+			return ""
+		}
+		if filepath.IsAbs(trimmed) {
+			return trimmed
+		}
+		return ""
+	}
+	return ""
+}
+
+func piWebSearchUpdateAvailable(installedPath string) (bool, error) {
+	if piOfflineModeEnabled() || installedPath == "" {
+		return false, nil
+	}
+
+	installedVersion, err := npmInstalledPackageVersion(installedPath)
+	if err != nil || installedVersion == "" {
+		return false, err
+	}
+
+	latestVersion, err := npmLatestPackageVersion(piWebSearchPkg)
+	if err != nil || latestVersion == "" {
+		return false, err
+	}
+
+	return latestVersion != installedVersion, nil
+}
+
+func piOfflineModeEnabled() bool {
+	value := os.Getenv("PI_OFFLINE")
+	return value == "1" || strings.EqualFold(value, "true") || strings.EqualFold(value, "yes")
+}
+
+func npmInstalledPackageVersion(installedPath string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(installedPath, "package.json"))
+	if err != nil {
+		return "", err
+	}
+
+	var payload struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return "", err
+	}
+	return payload.Version, nil
+}
+
+func npmLatestPackageVersion(pkg string) (string, error) {
+	client := http.Client{Timeout: 10 * time.Second}
+	requestURL := strings.TrimRight(npmRegistryBaseURL, "/") + "/" + url.PathEscape(pkg) + "/latest"
+	resp, err := client.Get(requestURL)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("npm registry returned %s", resp.Status)
+	}
+
+	var payload struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", err
+	}
+	return payload.Version, nil
 }
 
 func (p *Pi) Paths() []string {
