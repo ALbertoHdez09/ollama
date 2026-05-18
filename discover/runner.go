@@ -4,9 +4,7 @@ package discover
 
 import (
 	"context"
-	"io"
 	"log/slog"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -27,7 +25,6 @@ var (
 	deviceMu     sync.Mutex
 	devices      []ml.DeviceInfo
 	libDirs      map[string]struct{}
-	exe          string
 	bootstrapped bool
 )
 
@@ -43,15 +40,6 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 	if !bootstrapped {
 		msg = "GPU bootstrap discovery took"
 		libDirs = make(map[string]struct{})
-		var err error
-		exe, err = os.Executable()
-		if err != nil {
-			slog.Error("unable to lookup executable path", "error", err)
-			return nil
-		}
-		if eval, err := filepath.EvalSymlinks(exe); err == nil {
-			exe = eval
-		}
 		files, err := filepath.Glob(filepath.Join(ml.LibOllamaPath, "*", "*ggml-*"))
 		if err != nil {
 			slog.Debug("unable to lookup runner library directories", "error", err)
@@ -66,6 +54,7 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 
 		slog.Info("discovering available GPUs...")
 		detectIncompatibleLibraries()
+		detectOldAMDDriverWindows()
 
 		// Warn if any user-overrides are set which could lead to incorrect GPU discovery
 		overrideWarnings()
@@ -113,7 +102,11 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 
 			ctx1stPass, cancel := context.WithTimeout(ctx, bootstrapTimeout)
 			// For this pass, we retain duplicates in case any are incompatible with some libraries
-			devices = append(devices, bootstrapDevicesWithMetalRetry(ctx1stPass, ctx, bootstrapTimeout, dirs, nil)...)
+			discovered := bootstrapDevicesWithMetalRetry(ctx1stPass, ctx, bootstrapTimeout, dirs, nil)
+			if filepath.Base(dirs[len(dirs)-1]) == "cuda_v12" {
+				discovered = filterOldCUDADriver(ctx, discovered)
+			}
+			devices = append(devices, discovered...)
 			cancel()
 		}
 
@@ -146,7 +139,7 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 			wg.Add(1)
 			go func(i int) {
 				defer wg.Done()
-				extraEnvs := ml.GetDevicesEnv(devices[i:i+1], true)
+				extraEnvs := ml.GetDevicesEnv(devices[i : i+1])
 				devices[i].AddInitValidation(extraEnvs)
 				if len(bootstrapDevicesWithMetalRetry(ctx2ndPass, ctx, 30*time.Second, devices[i].LibraryPath, extraEnvs)) == 0 {
 					slog.Debug("filtering device which didn't fully initialize",
@@ -193,6 +186,7 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 					devices[i].FilterID = devices[i].ID
 					devices[i].ID = strconv.Itoa(postFilteredID[devices[i].Library])
 				}
+				remapFilterIDForUserVisibleDevices(&devices[i])
 				postFilteredID[devices[i].Library]++
 			}
 		}
@@ -328,15 +322,16 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 
 			// Bootstrapping may take longer in some cases (AMD windows), but we
 			// would rather use stale free data to get the model running sooner
-			ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
 
-			// Apply any dev filters to avoid re-discovering unsupported devices, and get IDs correct
-			// We avoid CUDA filters here to keep ROCm from failing to discover GPUs in a mixed environment
-			devFilter := ml.GetDevicesEnv(devices, false)
+			// Apply any device filters to avoid re-discovering unsupported devices,
+			// and get IDs correct. GetDevicesEnv only filters visibility when this
+			// pass is narrowed to a single device.
+			devFilter := ml.GetDevicesEnv(devices)
 
 			for dir := range libDirs {
-				updatedDevices := bootstrapDevices(ctx, []string{ml.LibOllamaPath, dir}, devFilter)
+				updatedDevices := bootstrapDevicesWithMetalRetry(rctx, ctx, 3*time.Second, []string{ml.LibOllamaPath, dir}, devFilter)
 				for _, u := range updatedDevices {
 					for i := range devices {
 						if u.DeviceID == devices[i].DeviceID && u.PCIID == devices[i].PCIID {
@@ -410,67 +405,212 @@ func filterOverlapByLibrary(supported map[string]map[string]map[string]int, need
 	}
 }
 
-type bootstrapRunner struct {
-	port int
-	cmd  *exec.Cmd
-}
-
-func (r *bootstrapRunner) GetPort() int {
-	return r.port
-}
-
-func (r *bootstrapRunner) HasExited() bool {
-	if r.cmd != nil && r.cmd.ProcessState != nil {
-		return true
-	}
-	return false
-}
-
 func bootstrapDevicesWithMetalRetry(firstAttemptCtx, retryParentCtx context.Context, timeout time.Duration, ollamaLibDirs []string, extraEnvs map[string]string) []ml.DeviceInfo {
-	runDiscovery := func(ctx context.Context, extraEnvs map[string]string) ([]ml.DeviceInfo, *llm.StatusWriter, int, error) {
+	extraEnvs = normalizeDiscoveryEnv(ollamaLibDirs, extraEnvs)
+
+	runDiscovery := func(ctx context.Context, extraEnvs map[string]string) ([]ml.DeviceInfo, *llm.StatusWriter, error) {
 		start := time.Now()
 		defer func() {
 			slog.Debug("bootstrap discovery took", "duration", time.Since(start), "OLLAMA_LIBRARY_PATH", ollamaLibDirs, "extra_envs", extraEnvs)
 		}()
-		return bootstrapDevicesWithStatus(ctx, ollamaLibDirs, extraEnvs)
+		return bootstrapDevicesWithStatusWatchdog(ctx, ollamaLibDirs, extraEnvs)
 	}
 
-	devices, status, exitCode, err := runDiscovery(firstAttemptCtx, extraEnvs)
+	devices, status, err := runDiscovery(firstAttemptCtx, extraEnvs)
 	if err == nil {
 		recordPersistentRunnerEnv(devices, extraEnvs)
+		return devices
 	}
-	if err != nil && llm.ShouldRetryWithMetalTensorDisabled(err, status) && (extraEnvs == nil || extraEnvs["GGML_METAL_TENSOR_DISABLE"] != "1") {
+
+	if llm.ShouldRetryWithMetalTensorDisabled(err, status) && (extraEnvs == nil || extraEnvs["GGML_METAL_TENSOR_DISABLE"] != "1") {
 		retryEnvs := map[string]string{}
 		for k, v := range extraEnvs {
 			retryEnvs[k] = v
 		}
 		retryEnvs["GGML_METAL_TENSOR_DISABLE"] = "1"
-		slog.Warn("retrying GPU discovery with Metal tensor API disabled", "error", err)
+		slog.Warn("retrying llama-server GPU discovery with Metal tensor API disabled", "error", err, "detail", lastDiscoveryStatusError(status))
+
 		retryCtx, cancel := context.WithTimeout(retryParentCtx, timeout)
 		defer cancel()
-		devices, status, exitCode, err = runDiscovery(retryCtx, retryEnvs)
+		devices, status, err = runDiscovery(retryCtx, retryEnvs)
 		if err == nil {
 			recordPersistentRunnerEnv(devices, retryEnvs)
+			return devices
 		}
 	}
 
-	if err != nil {
-		if exitCode >= 0 {
-			// Expected during bootstrapping while we filter out unsupported GPUs.
-			logutil.Trace("runner exited", "OLLAMA_LIBRARY_PATH", ollamaLibDirs, "extra_envs", extraEnvs, "code", exitCode, "detail", status.LastError())
-		} else {
-			slog.Info("failure during GPU discovery", "OLLAMA_LIBRARY_PATH", ollamaLibDirs, "extra_envs", extraEnvs, "error", err, "detail", status.LastError())
-		}
-	}
-
+	slog.Info("failure during llama-server GPU discovery", "OLLAMA_LIBRARY_PATH", ollamaLibDirs, "extra_envs", extraEnvs, "error", err, "detail", lastDiscoveryStatusError(status))
 	return devices
+}
+
+func normalizeDiscoveryEnv(ollamaLibDirs []string, extraEnvs map[string]string) map[string]string {
+	return normalizeDiscoveryEnvForGOOS(runtime.GOOS, ollamaLibDirs, extraEnvs)
+}
+
+func normalizeDiscoveryEnvForGOOS(goos string, ollamaLibDirs []string, extraEnvs map[string]string) map[string]string {
+	if goos != "linux" || len(ollamaLibDirs) == 0 || filepath.Base(ollamaLibDirs[len(ollamaLibDirs)-1]) != "rocm" {
+		return extraEnvs
+	}
+
+	if extraEnvs["ROCR_VISIBLE_DEVICES"] != "" || envconfig.RocrVisibleDevices() != "" {
+		return extraEnvs
+	}
+
+	source, tokens := rocmNumericVisibleDeviceSource(extraEnvs)
+	if len(tokens) == 0 {
+		return extraEnvs
+	}
+
+	env := make(map[string]string, len(extraEnvs)+1)
+	for k, v := range extraEnvs {
+		env[k] = v
+	}
+	env["ROCR_VISIBLE_DEVICES"] = strings.Join(tokens, ",")
+	env[source] = visibleDeviceOrdinals(len(tokens))
+	slog.Debug("normalizing AMD visible devices for ROCm discovery", "from_env", source, "ROCR_VISIBLE_DEVICES", env["ROCR_VISIBLE_DEVICES"], "visible_ordinals", env[source])
+	return env
+}
+
+type bootstrapDevicesResult struct {
+	devices []ml.DeviceInfo
+	status  *llm.StatusWriter
+	err     error
+}
+
+func bootstrapDevicesWithStatusWatchdog(ctx context.Context, ollamaLibDirs []string, extraEnvs map[string]string) ([]ml.DeviceInfo, *llm.StatusWriter, error) {
+	return runBootstrapDevicesWithStatusWatchdog(ctx, ollamaLibDirs, extraEnvs, llamaServerBootstrapDevicesWithStatus)
+}
+
+func runBootstrapDevicesWithStatusWatchdog(
+	ctx context.Context,
+	ollamaLibDirs []string,
+	extraEnvs map[string]string,
+	discover func(context.Context, []string, map[string]string) ([]ml.DeviceInfo, *llm.StatusWriter, error),
+) ([]ml.DeviceInfo, *llm.StatusWriter, error) {
+	resultCh := make(chan bootstrapDevicesResult, 1)
+	go func() {
+		devices, status, err := discover(ctx, ollamaLibDirs, extraEnvs)
+		resultCh <- bootstrapDevicesResult{devices: devices, status: status, err: err}
+	}()
+
+	select {
+	case result := <-resultCh:
+		return result.devices, result.status, result.err
+	case <-ctx.Done():
+		slog.Warn("llama-server GPU discovery watchdog timed out", "OLLAMA_LIBRARY_PATH", ollamaLibDirs, "extra_envs", extraEnvs, "error", ctx.Err())
+		return nil, nil, ctx.Err()
+	}
+}
+
+func remapFilterIDForUserVisibleDevices(device *ml.DeviceInfo) {
+	tokens := visibleDeviceFilterTokens(runtime.GOOS, device.Library)
+	if len(tokens) == 0 {
+		return
+	}
+
+	id := device.FilterID
+	if id == "" {
+		id = device.ID
+	}
+	index, err := strconv.Atoi(id)
+	if err != nil || index < 0 || index >= len(tokens) {
+		return
+	}
+
+	device.FilterID = tokens[index]
+}
+
+func visibleDeviceFilterTokens(goos, library string) []string {
+	switch library {
+	case "CUDA":
+		return splitVisibleDeviceList(envconfig.CudaVisibleDevices())
+	case "ROCm":
+		if goos == "linux" {
+			if tokens := splitVisibleDeviceList(envconfig.RocrVisibleDevices()); len(tokens) > 0 {
+				return tokens
+			}
+			if _, tokens := rocmNumericVisibleDeviceSource(nil); len(tokens) > 0 {
+				return tokens
+			}
+			return nil
+		}
+		for _, value := range []string{envconfig.HipVisibleDevices(), envconfig.GpuDeviceOrdinal(), envconfig.CudaVisibleDevices()} {
+			if tokens := splitNumericVisibleDeviceList(value); len(tokens) > 0 {
+				return tokens
+			}
+		}
+	case "Vulkan":
+		return splitVisibleDeviceList(envconfig.VkVisibleDevices())
+	}
+
+	return nil
+}
+
+func rocmNumericVisibleDeviceSource(extraEnvs map[string]string) (string, []string) {
+	for _, name := range []string{"HIP_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL", "CUDA_VISIBLE_DEVICES"} {
+		value := extraEnvs[name]
+		if value == "" {
+			switch name {
+			case "HIP_VISIBLE_DEVICES":
+				value = envconfig.HipVisibleDevices()
+			case "GPU_DEVICE_ORDINAL":
+				value = envconfig.GpuDeviceOrdinal()
+			case "CUDA_VISIBLE_DEVICES":
+				value = envconfig.CudaVisibleDevices()
+			}
+		}
+		if tokens := splitNumericVisibleDeviceList(value); len(tokens) > 0 {
+			return name, tokens
+		}
+	}
+	return "", nil
+}
+
+func splitVisibleDeviceList(value string) []string {
+	fields := strings.Split(value, ",")
+	tokens := make([]string, 0, len(fields))
+	for _, field := range fields {
+		field = strings.TrimSpace(field)
+		if field != "" {
+			tokens = append(tokens, field)
+		}
+	}
+	return tokens
+}
+
+func splitNumericVisibleDeviceList(value string) []string {
+	tokens := splitVisibleDeviceList(value)
+	if len(tokens) == 0 {
+		return nil
+	}
+	for _, token := range tokens {
+		index, err := strconv.Atoi(token)
+		if err != nil || index < 0 {
+			return nil
+		}
+	}
+	return tokens
+}
+
+func visibleDeviceOrdinals(count int) string {
+	ordinals := make([]string, count)
+	for i := range ordinals {
+		ordinals[i] = strconv.Itoa(i)
+	}
+	return strings.Join(ordinals, ",")
+}
+
+func lastDiscoveryStatusError(status *llm.StatusWriter) string {
+	if status == nil {
+		return ""
+	}
+	return status.LastError()
 }
 
 func recordPersistentRunnerEnv(devices []ml.DeviceInfo, extraEnvs map[string]string) {
 	if extraEnvs["GGML_METAL_TENSOR_DISABLE"] != "1" {
 		return
 	}
-
 	for i := range devices {
 		if devices[i].Library != "Metal" {
 			continue
@@ -480,44 +620,6 @@ func recordPersistentRunnerEnv(devices []ml.DeviceInfo, extraEnvs map[string]str
 		}
 		devices[i].RunnerEnvOverrides["GGML_METAL_TENSOR_DISABLE"] = "1"
 	}
-}
-
-func bootstrapDevices(ctx context.Context, ollamaLibDirs []string, extraEnvs map[string]string) []ml.DeviceInfo {
-	devices, _, _, _ := bootstrapDevicesWithStatus(ctx, ollamaLibDirs, extraEnvs)
-	return devices
-}
-
-func bootstrapDevicesWithStatus(ctx context.Context, ollamaLibDirs []string, extraEnvs map[string]string) ([]ml.DeviceInfo, *llm.StatusWriter, int, error) {
-	var baseOut io.Writer = io.Discard
-	if envconfig.LogLevel() == logutil.LevelTrace {
-		baseOut = os.Stderr
-	}
-
-	status := llm.NewStatusWriter(baseOut)
-	cmd, port, err := llm.StartRunner(
-		true, // ollama engine
-		"",   // no model
-		ollamaLibDirs,
-		status,
-		extraEnvs,
-	)
-	if err != nil {
-		slog.Debug("failed to start runner to discovery GPUs", "error", err)
-		return nil, status, -1, err
-	}
-
-	go func() {
-		cmd.Wait() // exit status ignored
-	}()
-
-	defer cmd.Process.Kill()
-
-	devices, err := ml.GetDevicesFromRunner(ctx, &bootstrapRunner{port: port, cmd: cmd})
-	exitCode := -1
-	if cmd.ProcessState != nil {
-		exitCode = cmd.ProcessState.ExitCode()
-	}
-	return devices, status, exitCode, err
 }
 
 func overrideWarnings() {

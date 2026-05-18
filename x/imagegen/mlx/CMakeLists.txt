@@ -99,7 +99,7 @@ FetchContent_MakeAvailable(mlx-c)
 # every .cu spawns concurrent cicc instances; each cicc can consume several GB
 # compiling MLX's CUTLASS-using kernels.  This in turn can cause OOMs.
 #
-# We use a pool to cover all MLX CUDA sources. Pool size is derived from total 
+# We use a pool to cover all MLX CUDA sources. Pool size is derived from total
 # host RAM via a per-file memory budget.
 #
 # This was calibrated with `-t 6`.  Higher -t may require overriding

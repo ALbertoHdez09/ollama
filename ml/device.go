@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"os"
 	"runtime"
 	"slices"
 	"sort"
@@ -312,6 +313,14 @@ type DeviceInfo struct {
 	DriverMajor int `json:"driver_major,omitempty"`
 	DriverMinor int `json:"driver_minor,omitempty"`
 
+	// NVIDIADriverMajor is the NVIDIA kernel driver branch. CUDA driver APIs
+	// expose a separate CUDA compatibility version, so keep this distinct.
+	NVIDIADriverMajor int `json:"-"`
+
+	// GFXTarget is the AMD GPU gfx target string (e.g. "gfx1100") for ROCm
+	// device validation. Empty on non-AMD devices.
+	GFXTarget string `json:"gfx_target,omitempty"`
+
 	// Where backends were loaded from
 	LibraryPath []string
 
@@ -481,12 +490,13 @@ func (a DeviceInfo) IsBetter(b DeviceInfo) bool {
 	return cmp[0] == bLibSplit[1]
 }
 
-// For each GPU, check if it does NOT support flash attention
+// FlashAttentionSupported reports whether flash attention can be used across
+// all selected devices.
 func FlashAttentionSupported(l []DeviceInfo) bool {
 	for _, gpu := range l {
 		supportsFA := gpu.Library == "cpu" ||
 			gpu.Name == "Metal" || gpu.Library == "Metal" ||
-			(gpu.Library == "CUDA" && gpu.DriverMajor >= 7 && !(gpu.ComputeMajor == 7 && gpu.ComputeMinor == 2)) ||
+			cudaFlashAttentionSupported(gpu) ||
 			gpu.Library == "ROCm" ||
 			gpu.Library == "Vulkan"
 
@@ -495,6 +505,22 @@ func FlashAttentionSupported(l []DeviceInfo) bool {
 		}
 	}
 	return true
+}
+
+func cudaFlashAttentionSupported(gpu DeviceInfo) bool {
+	if gpu.Library != "CUDA" ||
+		gpu.ComputeMajor < 7 ||
+		(gpu.ComputeMajor == 7 && gpu.ComputeMinor == 2) {
+		return false
+	}
+
+	if gpu.DriverMajor == 0 {
+		slog.Warn("CUDA driver version unavailable; allowing flash attention based on compute capability",
+			"device", gpu.Description, "compute", gpu.Compute())
+		return true
+	}
+
+	return gpu.DriverMajor >= 7
 }
 
 type FlashAttentionType int32
@@ -525,12 +551,12 @@ func (f FlashAttentionType) String() string {
 
 // Given the list of GPUs this instantiation is targeted for,
 // figure out the device environment variables and any recorded
-// per-device runner environment overrides. Set mustFilter true to enable
-// filtering of CUDA devices.
-func GetDevicesEnv(l []DeviceInfo, mustFilter bool) map[string]string {
+// per-device runner environment overrides.
+func GetDevicesEnv(l []DeviceInfo) map[string]string {
 	if len(l) == 0 {
 		return nil
 	}
+	mustFilter := len(l) == 1
 	env := map[string]string{}
 	for _, d := range l {
 		d.updateVisibleDevicesEnv(env, mustFilter)
@@ -574,12 +600,15 @@ func (d DeviceInfo) PreferredLibrary(other DeviceInfo) bool {
 
 func (d DeviceInfo) updateVisibleDevicesEnv(env map[string]string, mustFilter bool) {
 	var envVar string
+	var rocmOrdinalEnv string
 	switch d.Library {
 	case "ROCm":
 		// ROCm must be filtered as it can crash the runner on unsupported devices
 		envVar = "ROCR_VISIBLE_DEVICES"
 		if runtime.GOOS != "linux" {
-			envVar = "HIP_VISIBLE_DEVICES"
+			envVar = rocmNonLinuxVisibleDevicesEnv()
+		} else {
+			rocmOrdinalEnv = rocmLinuxOrdinalVisibleDevicesEnv()
 		}
 	case "CUDA":
 		if !mustFilter {
@@ -588,11 +617,16 @@ func (d DeviceInfo) updateVisibleDevicesEnv(env map[string]string, mustFilter bo
 			return
 		}
 		envVar = "CUDA_VISIBLE_DEVICES"
+	case "Vulkan":
+		if !mustFilter {
+			return
+		}
+		envVar = "GGML_VK_VISIBLE_DEVICES"
 	default:
-		// Vulkan is not filtered via env var, but via scheduling decisions
 		return
 	}
 	v, existing := env[envVar]
+	childOrdinal := visibleDeviceCount(v)
 	if existing {
 		v = v + ","
 	}
@@ -602,6 +636,63 @@ func (d DeviceInfo) updateVisibleDevicesEnv(env map[string]string, mustFilter bo
 		v = v + d.ID
 	}
 	env[envVar] = v
+
+	if rocmOrdinalEnv != "" {
+		v, existing = env[rocmOrdinalEnv]
+		if existing {
+			v = v + ","
+		}
+		v = v + strconv.Itoa(childOrdinal)
+		env[rocmOrdinalEnv] = v
+	}
+}
+
+func visibleDeviceCount(value string) int {
+	count := 0
+	for _, field := range strings.Split(value, ",") {
+		if strings.TrimSpace(field) != "" {
+			count++
+		}
+	}
+	return count
+}
+
+func rocmLinuxOrdinalVisibleDevicesEnv() string {
+	if runtime.GOOS != "linux" || os.Getenv("ROCR_VISIBLE_DEVICES") != "" {
+		return ""
+	}
+	for _, name := range []string{"HIP_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL", "CUDA_VISIBLE_DEVICES"} {
+		if numericVisibleDeviceList(os.Getenv(name)) {
+			return name
+		}
+	}
+	return ""
+}
+
+func rocmNonLinuxVisibleDevicesEnv() string {
+	for _, name := range []string{"HIP_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL", "CUDA_VISIBLE_DEVICES"} {
+		if numericVisibleDeviceList(os.Getenv(name)) {
+			return name
+		}
+	}
+	return "HIP_VISIBLE_DEVICES"
+}
+
+func numericVisibleDeviceList(value string) bool {
+	fields := strings.Split(value, ",")
+	found := false
+	for _, field := range fields {
+		field = strings.TrimSpace(field)
+		if field == "" {
+			continue
+		}
+		index, err := strconv.Atoi(field)
+		if err != nil || index < 0 {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 type BaseRunner interface {
